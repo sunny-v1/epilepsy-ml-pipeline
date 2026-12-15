@@ -1,5 +1,0 @@
-# Installs this project (editable) with notebook and optional extras.
-# Dependencies are declared in pyproject.toml.
-# PyTorch publishes Python 3.15 wheels on its own index rather than PyPI.
---extra-index-url https://download.pytorch.org/whl/cpu
--e .[notebooks,extras]
