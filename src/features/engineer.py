@@ -1,185 +1,105 @@
-"""
-Feature engineering utilities for transforming raw features.
-Applies domain-specific feature transformations and enrichment.
-"""
+"""Vectorized tabular feature engineering utilities."""
+
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, skew
 
-from src.features.extractor import SignalFeatureExtractor
+
+def _numeric_values(df: pd.DataFrame) -> np.ndarray:
+    numeric = df.select_dtypes(include=[np.number])
+    if numeric.empty:
+        raise ValueError("Input DataFrame must contain at least one numeric column.")
+    return numeric.to_numpy(dtype=float)
 
 
 def add_ratio_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Add simple feature-engineered ratio features.
-
-    Args:
-        df: Input dataframe with numeric features
-
-    Returns:
-        Dataframe with additional ratio features
-    """
+    """Append row-wise ratio and aggregate features computed from the input numeric columns."""
     engineered = df.copy()
+    values = _numeric_values(df)
 
-    if engineered.shape[1] >= 2:
-        # Ratio of mean to standard deviation
-        engineered["mean_div_std"] = (
-            engineered.mean(axis=1) / (engineered.std(axis=1) + 1e-8)
-        )
+    if values.shape[1] >= 2:
+        row_mean = np.mean(values, axis=1)
+        row_std = np.std(values, axis=1, ddof=1)
+        row_min = np.min(values, axis=1)
+        row_max = np.max(values, axis=1)
+        row_median = np.median(values, axis=1)
 
-        # Ratio of max to min
-        engineered["max_div_min"] = (
-            engineered.max(axis=1) / (engineered.min(axis=1).replace(0, 1e-8))
-        )
+        safe_min = np.where(row_min == 0, 1e-8, row_min)
+        engineered["mean_div_std"] = row_mean / (row_std + 1e-8)
+        engineered["max_div_min"] = row_max / safe_min
+        engineered["cv"] = row_std / (np.abs(row_mean) + 1e-8)
+        engineered["range_div_median"] = (row_max - row_min) / (np.abs(row_median) + 1e-8)
 
-        # Coefficient of variation
-        engineered["cv"] = (
-            engineered.std(axis=1) / (engineered.mean(axis=1).abs() + 1e-8)
-        )
-
-        # Range normalized by median
-        engineered["range_div_median"] = (
-            (engineered.max(axis=1) - engineered.min(axis=1)) /
-            (engineered.median(axis=1).abs() + 1e-8)
-        )
-
-    # Signal characteristics
-    engineered["sum"] = engineered.sum(axis=1)
-    engineered["product"] = engineered.prod(axis=1)
-
+    engineered["row_sum"] = np.sum(values, axis=1)
+    engineered["row_l2_norm"] = np.linalg.norm(values, axis=1)
     return engineered
 
 
 def add_statistical_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Add advanced statistical features.
-
-    Args:
-        df: Input dataframe
-
-    Returns:
-        Dataframe with statistical features
-    """
+    """Append vectorized higher-order moments, quantiles, and Shannon entropy."""
     engineered = df.copy()
+    values = _numeric_values(df)
 
-    # Skewness and kurtosis
-    engineered["skewness"] = df.apply(lambda row: skew(row.values), axis=1)
-    engineered["kurtosis"] = df.apply(lambda row: kurtosis(row.values), axis=1)
+    q25 = np.quantile(values, 0.25, axis=1)
+    q50 = np.quantile(values, 0.50, axis=1)
+    q75 = np.quantile(values, 0.75, axis=1)
 
-    # Percentile-based features
-    engineered["q25"] = df.quantile(0.25, axis=1)
-    engineered["q50"] = df.quantile(0.50, axis=1)
-    engineered["q75"] = df.quantile(0.75, axis=1)
-    engineered["iqr"] = engineered["q75"] - engineered["q25"]
+    abs_vals = np.abs(values)
+    totals = np.sum(abs_vals, axis=1, keepdims=True) + 1e-12
+    probs = abs_vals / totals
+    entropy = -np.sum(probs * np.log(probs + 1e-12), axis=1)
 
-    # Entropy-based feature
-    def shannon_entropy(row):
-        # Normalize to probability distribution
-        normalized = np.abs(row) / (np.sum(np.abs(row)) + 1e-10)
-        return -np.sum(normalized * np.log(normalized + 1e-10))
-
-    engineered["entropy"] = df.apply(shannon_entropy, axis=1)
-
+    engineered["skewness"] = np.nan_to_num(skew(values, axis=1), nan=0.0)
+    engineered["kurtosis"] = np.nan_to_num(kurtosis(values, axis=1), nan=0.0)
+    engineered["q25"] = q25
+    engineered["q50"] = q50
+    engineered["q75"] = q75
+    engineered["iqr"] = q75 - q25
+    engineered["entropy"] = entropy
     return engineered
 
 
-def add_interaction_features(df: pd.DataFrame, n_interactions=5) -> pd.DataFrame:
-    """
-    Add polynomial interaction features between top features.
-
-    Args:
-        df: Input dataframe
-        n_interactions: Number of interaction terms
-
-    Returns:
-        Dataframe with interaction features
-    """
+def add_interaction_features(df: pd.DataFrame, n_interactions: int = 5) -> pd.DataFrame:
+    """Append pairwise product interactions among the highest-variance numeric features."""
     engineered = df.copy()
-
-    # Get top features by variance
-    variances = df.var()
+    variances = df.select_dtypes(include=[np.number]).var()
     top_features = variances.nlargest(min(n_interactions, len(variances))).index.tolist()
 
-    # Create interaction terms
-    for i in range(len(top_features)):
-        for j in range(i + 1, len(top_features)):
-            feat1 = top_features[i]
-            feat2 = top_features[j]
+    for i, feat1 in enumerate(top_features):
+        for feat2 in top_features[i + 1 :]:
             engineered[f"{feat1}_x_{feat2}"] = df[feat1] * df[feat2]
-
     return engineered
 
 
-def normalize_features(df: pd.DataFrame, method="standard") -> pd.DataFrame:
+def enrich_features(
+    df: pd.DataFrame,
+    include_statistical: bool = True,
+    include_interactions: bool = False,
+    n_interactions: int = 3,
+) -> pd.DataFrame:
     """
-    Normalize features.
-
-    Args:
-        df: Input dataframe
-        method: 'standard' (z-score) or 'minmax'
-
-    Returns:
-        Normalized dataframe
+    Compute engineered summary columns from the raw input features without cross-contaminating
+    statistics across newly derived columns.
     """
-    normalized = df.copy()
+    parts = [df.copy()]
 
-    if method == "standard":
-        normalized = (df - df.mean()) / (df.std() + 1e-8)
-    elif method == "minmax":
-        normalized = (df - df.min()) / (df.max() - df.min() + 1e-8)
-
-    # Handle any NaNs or infs
-    normalized = normalized.fillna(0).replace([np.inf, -np.inf], 0)
-
-    return normalized
-
-
-def enrich_features(df: pd.DataFrame, include_statistical=True,
-                   include_interactions=False) -> pd.DataFrame:
-    """
-    Apply full feature engineering pipeline.
-
-    Args:
-        df: Input dataframe
-        include_statistical: Whether to add statistical features
-        include_interactions: Whether to add interaction features
-
-    Returns:
-        Feature-engineered dataframe
-    """
-    df_enriched = add_ratio_features(df)
+    ratio_df = add_ratio_features(df)
+    new_ratio_cols = [c for c in ratio_df.columns if c not in df.columns]
+    if new_ratio_cols:
+        parts.append(ratio_df[new_ratio_cols])
 
     if include_statistical:
-        df_enriched = add_statistical_features(df_enriched)
+        stat_df = add_statistical_features(df)
+        new_stat_cols = [c for c in stat_df.columns if c not in df.columns]
+        if new_stat_cols:
+            parts.append(stat_df[new_stat_cols])
 
     if include_interactions:
-        df_enriched = add_interaction_features(df_enriched, n_interactions=3)
+        inter_df = add_interaction_features(df, n_interactions=n_interactions)
+        new_inter_cols = [c for c in inter_df.columns if c not in df.columns]
+        if new_inter_cols:
+            parts.append(inter_df[new_inter_cols])
 
-    return df_enriched
-
-
-def extract_eeg_features_tabular(eeg_data, fs=256):
-    """
-    Convert 3D EEG data (samples, channels, timepoints) to 2D tabular format.
-
-    Args:
-        eeg_data: EEG array (n_samples, n_channels, signal_length)
-        fs: Sampling frequency
-
-    Returns:
-        Tuple of (DataFrame with one row per sample, list of feature column names)
-    """
-    _, n_channels, _ = eeg_data.shape
-    base_names = SignalFeatureExtractor.get_feature_names(include_wavelets=False)
-    feature_names = [f"ch{ch}_{name}" for ch in range(n_channels) for name in base_names]
-
-    rows = [
-        np.concatenate([
-            SignalFeatureExtractor.extract_all_features(sample[ch], fs=fs, include_wavelets=False)
-            for ch in range(n_channels)
-        ])
-        for sample in eeg_data
-    ]
-
-    return pd.DataFrame(rows, columns=feature_names), feature_names
+    return pd.concat(parts, axis=1)

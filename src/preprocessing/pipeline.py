@@ -1,167 +1,158 @@
-"""
-Preprocessing pipelines for biomedical and EEG data.
-Includes filtering, normalization, feature selection, and dimensionality reduction.
-"""
+"""Preprocessing pipelines and transformers for tabular biomedical and EEG data."""
+
+from __future__ import annotations
 
 import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectKBest, f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import PolynomialFeatures, RobustScaler, StandardScaler
 
-from src.preprocessing.eeg_filters import apply_eeg_filter
+from src.preprocessing.eeg_filters import apply_artifact_removal, apply_eeg_filter
 
 
-def _base_steps(scale_method):
-    scaler = RobustScaler() if scale_method == "robust" else StandardScaler()
+def _base_steps(scale_method: str) -> list[tuple[str, BaseEstimator]]:
+    if scale_method == "robust":
+        scaler: BaseEstimator = RobustScaler()
+    elif scale_method == "standard":
+        scaler = StandardScaler()
+    else:
+        raise ValueError(f"Unsupported scale_method '{scale_method}'. Use 'standard' or 'robust'.")
     return [("imputer", SimpleImputer(strategy="median")), ("scaler", scaler)]
 
 
-def build_preprocessing_pipeline(k_best=12, scale_method="standard", add_poly=True):
+def build_preprocessing_pipeline(
+    k_best: int | str | None = 12,
+    scale_method: str = "standard",
+    add_poly: bool = True,
+) -> Pipeline:
     """
-    Create a reusable preprocessing pipeline for numeric tabular data.
+    Create a scikit-learn preprocessing pipeline for numeric tabular data.
 
     Args:
-        k_best: Number of features to select
-        scale_method: 'standard' or 'robust' scaling
-        add_poly: Whether to add degree-2 polynomial features
-
-    Returns:
-        sklearn Pipeline object
+        k_best: Number of top features to keep via ANOVA F-value, or `None` to skip selection.
+        scale_method: `'standard'` or `'robust'`.
+        add_poly: Whether to add degree-2 polynomial features before selection.
     """
     steps = _base_steps(scale_method)
     if add_poly:
         steps.append(("poly", PolynomialFeatures(degree=2, include_bias=False)))
-    steps.append(("selector", SelectKBest(score_func=f_classif, k=k_best)))
+    if k_best is not None:
+        steps.append(("selector", SelectKBest(score_func=f_classif, k=k_best)))
     return Pipeline(steps)
 
 
-def build_pca_pipeline(n_components=20, scale_method="standard"):
-    """
-    Create a preprocessing pipeline with PCA for dimensionality reduction.
-
-    Args:
-        n_components: Number of PCA components
-        scale_method: 'standard' or 'robust' scaling
-
-    Returns:
-        sklearn Pipeline object
-    """
+def build_pca_pipeline(
+    n_components: int | float = 20,
+    scale_method: str = "standard",
+    random_state: int = 42,
+) -> Pipeline:
+    """Create a scikit-learn preprocessing pipeline ending with PCA."""
     steps = _base_steps(scale_method)
-    steps.append(("pca", PCA(n_components=n_components, random_state=42)))
+    steps.append(("pca", PCA(n_components=n_components, random_state=random_state)))
     return Pipeline(steps)
 
 
-def build_eeg_preprocessing_pipeline(
-    fs=256,
-    apply_filter=True,
-    filter_type="bandpass",
-    lowcut=1.0,
-    highcut=50.0,
-    order=4,
-):
-    """
-    Create an EEG-specific preprocessing function that filters each row as a signal.
+class EEGFilterTransformer(BaseEstimator, TransformerMixin):
+    """Scikit-learn transformer applying row-wise EEG filtering and optional artifact removal."""
 
-    Args:
-        fs: Sampling frequency (Hz)
-        apply_filter: Whether to apply frequency filtering
-        filter_type: 'bandpass', 'highpass', 'lowpass', or 'notch'
-        lowcut: Low cutoff frequency (Hz)
-        highcut: High cutoff frequency (Hz)
-        order: Filter order
+    def __init__(
+        self,
+        fs: float = 256.0,
+        filter_type: str = "bandpass",
+        lowcut: float = 1.0,
+        highcut: float = 50.0,
+        order: int = 4,
+        remove_artifacts: bool = False,
+        artifact_threshold: float = 3.0,
+    ) -> None:
+        self.fs = fs
+        self.filter_type = filter_type
+        self.lowcut = lowcut
+        self.highcut = highcut
+        self.order = order
+        self.remove_artifacts = remove_artifacts
+        self.artifact_threshold = artifact_threshold
 
-    Returns:
-        Function `preprocess(X, y=None)` mapping a DataFrame to a filtered DataFrame
-    """
-    def preprocess(X, y=None):
-        if not apply_filter:
-            return X.copy()
-        return X.apply(
-            lambda row: apply_eeg_filter(
-                row.values, fs=fs, filter_type=filter_type,
-                lowcut=lowcut, highcut=highcut, order=order,
-            ),
-            axis=1,
-            result_type="expand",
-        )
+    def fit(self, X: np.ndarray | pd.DataFrame, y: object = None) -> EEGFilterTransformer:
+        return self
 
-    return preprocess
+    def transform(self, X: np.ndarray | pd.DataFrame) -> np.ndarray:
+        arr = np.asarray(X, dtype=float)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D array (n_samples, n_timepoints), got {arr.ndim}D.")
+
+        rows = []
+        for row in arr:
+            filtered = apply_eeg_filter(
+                row,
+                fs=self.fs,
+                filter_type=self.filter_type,
+                lowcut=self.lowcut,
+                highcut=self.highcut,
+                order=self.order,
+            )
+            if self.remove_artifacts:
+                filtered = apply_artifact_removal(filtered, threshold=self.artifact_threshold)
+            rows.append(filtered)
+        return np.vstack(rows)
 
 
-def adaptive_k_best(X, y=None, percentile=0.8, min_k=5):
-    """
-    Adaptively select number of features based on data shape.
-
-    Args:
-        X: Feature matrix
-        y: Unused; kept for API compatibility
-        percentile: Fraction of features to keep
-        min_k: Minimum number of features
-
-    Returns:
-        Number of features to select
-    """
+def adaptive_k_best(
+    X: np.ndarray | pd.DataFrame,
+    percentile: float = 0.8,
+    min_k: int = 5,
+    max_k: int | None = None,
+) -> int:
+    """Choose a bounded number of features `k` proportional to the column count."""
     n_features = X.shape[1]
-    return min(max(min_k, int(n_features * percentile)), n_features)
+    k = max(min_k, int(n_features * percentile))
+    if max_k is not None:
+        k = min(k, max_k)
+    return min(k, n_features)
 
 
 class EEGPreprocessor:
-    """Single-signal EEG preprocessing: bandpass filter, artifact removal, normalization."""
+    """Single-signal EEG preprocessor: bandpass filtering, artifact removal, and z-scoring."""
 
-    def __init__(self, fs=256, lowcut=1.0, highcut=50.0, order=4):
-        """
-        Initialize EEG preprocessor.
-
-        Args:
-            fs: Sampling frequency
-            lowcut: Low cutoff frequency
-            highcut: High cutoff frequency
-            order: Filter order
-        """
+    def __init__(
+        self,
+        fs: float = 256.0,
+        lowcut: float = 1.0,
+        highcut: float = 50.0,
+        order: int = 4,
+    ) -> None:
         self.fs = fs
         self.lowcut = lowcut
         self.highcut = highcut
         self.order = order
 
-    def apply_bandpass_filter(self, signal_data):
-        """Apply bandpass filter to remove artifacts and noise."""
+    def apply_bandpass_filter(self, signal_data: np.ndarray) -> np.ndarray:
+        """Apply zero-phase bandpass filter to remove drift and high-frequency noise."""
         return apply_eeg_filter(
-            signal_data, fs=self.fs, filter_type="bandpass",
-            lowcut=self.lowcut, highcut=self.highcut, order=self.order,
+            signal_data,
+            fs=self.fs,
+            filter_type="bandpass",
+            lowcut=self.lowcut,
+            highcut=self.highcut,
+            order=self.order,
         )
 
-    def remove_artifacts(self, signal_data, threshold=3.0):
-        """
-        Replace samples beyond `threshold` standard deviations with the nearest valid sample.
+    def remove_artifacts(self, signal_data: np.ndarray, threshold: float = 3.0) -> np.ndarray:
+        """Attenuate amplitude outliers using `apply_artifact_removal`."""
+        return apply_artifact_removal(signal_data, method="zscore", threshold=threshold)
 
-        Args:
-            signal_data: Input signal
-            threshold: Standard deviation threshold for artifact detection
+    @staticmethod
+    def normalize(signal_data: np.ndarray) -> np.ndarray:
+        """Standardize signal to zero mean and unit variance."""
+        arr = np.asarray(signal_data, dtype=float)
+        return (arr - np.mean(arr)) / (np.std(arr) + 1e-8)
 
-        Returns:
-            Signal with artifacts attenuated
-        """
-        mean = np.mean(signal_data)
-        std = np.std(signal_data)
-        artifact_mask = np.abs(signal_data - mean) > (threshold * std)
-        signal_clean = signal_data.copy()
-
-        valid_indices = np.flatnonzero(~artifact_mask)
-        if artifact_mask.any() and len(valid_indices) > 1:
-            for idx in np.flatnonzero(artifact_mask):
-                closest = valid_indices[np.argmin(np.abs(valid_indices - idx))]
-                signal_clean[idx] = signal_data[closest]
-
-        return signal_clean
-
-    def normalize(self, signal_data):
-        """Normalize signal to zero mean and unit variance."""
-        return (signal_data - np.mean(signal_data)) / (np.std(signal_data) + 1e-8)
-
-    def preprocess(self, signal_data):
-        """Apply bandpass filtering, artifact removal, and normalization."""
-        signal_data = self.apply_bandpass_filter(signal_data)
-        signal_data = self.remove_artifacts(signal_data)
-        return self.normalize(signal_data)
+    def preprocess(self, signal_data: np.ndarray) -> np.ndarray:
+        """Apply bandpass filtering, artifact removal, and standardization."""
+        filtered = self.apply_bandpass_filter(signal_data)
+        cleaned = self.remove_artifacts(filtered)
+        return self.normalize(cleaned)

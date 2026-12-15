@@ -1,130 +1,118 @@
-"""
-Training utilities for both classical ML and deep learning models.
-Includes hyperparameter tuning, cross-validation, and PyTorch training loops.
-"""
+"""Training, cross-validation, hyperparameter tuning, and splitting utilities."""
+
+from __future__ import annotations
+
+import copy
+import logging
+from typing import Any
 
 import numpy as np
+import pandas as pd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.model_selection import GridSearchCV, cross_validate, train_test_split
+from sklearn.base import BaseEstimator
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate, train_test_split
 
 from src.models.deep import get_device
 
+logger = logging.getLogger(__name__)
 
-def _to_tensor(data, dtype, device):
-    """Convert a DataFrame/Series, ndarray, or tensor to a tensor on `device`."""
+
+def _to_tensor(data: Any, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Convert an array-like object or tensor to a tensor on `device`."""
     if isinstance(data, torch.Tensor):
         return data.to(device=device, dtype=dtype)
     return torch.tensor(np.asarray(data), dtype=dtype, device=device)
 
 
-def train_sklearn(model, X_train, y_train, **kwargs):
-    """
-    Train a scikit-learn model.
-
-    Args:
-        model: Sklearn model instance
-        X_train: Training features
-        y_train: Training labels
-        **kwargs: Unused; kept for API compatibility
-
-    Returns:
-        Trained model
-    """
-    return model.fit(X_train, y_train)
+def _predict_logits(model: nn.Module, X: Any, device: torch.device | None = None) -> torch.Tensor:
+    """Run forward inference on `model` in evaluation mode without gradient tracking."""
+    resolved_device = device or get_device()
+    model = model.to(resolved_device)
+    model.eval()
+    with torch.no_grad():
+        return model(_to_tensor(X, torch.float32, resolved_device))
 
 
-def hyperparameter_tuning(model, param_grid, X_train, y_train, cv=5, n_jobs=-1):
-    """
-    Perform grid search for hyperparameter tuning.
-
-    Args:
-        model: Sklearn model
-        param_grid: Parameter grid for search
-        X_train: Training features
-        y_train: Training labels
-        cv: Number of cross-validation folds
-        n_jobs: Number of parallel jobs
-
-    Returns:
-        Tuple of (best_model, best_params, cv_results)
-    """
-    grid_search = GridSearchCV(model, param_grid, cv=cv, n_jobs=n_jobs, scoring='f1_weighted')
+def hyperparameter_tuning(
+    model: BaseEstimator,
+    param_grid: dict[str, Any] | list[dict[str, Any]],
+    X_train: Any,
+    y_train: Any,
+    cv: int = 5,
+    scoring: str = "f1_weighted",
+    n_jobs: int = -1,
+) -> tuple[BaseEstimator, dict[str, Any], dict[str, Any]]:
+    """Run stratified grid search and return `(best_estimator, best_params, cv_results)`."""
+    grid_search = GridSearchCV(model, param_grid, cv=cv, n_jobs=n_jobs, scoring=scoring)
     grid_search.fit(X_train, y_train)
     return grid_search.best_estimator_, grid_search.best_params_, grid_search.cv_results_
 
 
-def cross_val_evaluate(model, X_train, y_train, cv=5):
-    """
-    Perform cross-validation evaluation.
-
-    Args:
-        model: Sklearn model
-        X_train: Training features
-        y_train: Training labels
-        cv: Number of folds
-
-    Returns:
-        Dictionary with cross-validation results
-    """
-    scoring = {
-        'accuracy': 'accuracy',
-        'f1_weighted': 'f1_weighted',
-        'precision': 'precision_weighted',
-        'recall': 'recall_weighted',
+def cross_val_evaluate(
+    model: BaseEstimator,
+    X_train: Any,
+    y_train: Any,
+    cv: int = 5,
+    random_state: int = 42,
+    return_train_score: bool = True,
+) -> dict[str, np.ndarray]:
+    """Run stratified k-fold cross-validation across standard classification metrics."""
+    splitter = StratifiedKFold(n_splits=cv, shuffle=True, random_state=random_state)
+    scoring: dict[str, str] = {
+        "accuracy": "accuracy",
+        "f1_weighted": "f1_weighted",
+        "f1_macro": "f1_macro",
+        "precision": "precision_weighted",
+        "recall": "recall_weighted",
     }
-    return cross_validate(model, X_train, y_train, cv=cv, scoring=scoring, return_train_score=True)
+    if len(np.unique(y_train)) == 2:
+        scoring["roc_auc"] = "roc_auc"
+    return cross_validate(
+        model, X_train, y_train, cv=splitter, scoring=scoring, return_train_score=return_train_score
+    )
 
 
 def train_torch(
-    model,
-    X_train,
-    y_train,
-    X_val,
-    y_val,
-    epochs=30,
-    lr=1e-3,
-    batch_size=32,
-    device=None,
-    early_stopping=True,
-    patience=5,
-    verbose=True,
-):
+    model: nn.Module,
+    X_train: Any,
+    y_train: Any,
+    X_val: Any,
+    y_val: Any,
+    epochs: int = 30,
+    lr: float = 1e-3,
+    batch_size: int = 32,
+    device: torch.device | None = None,
+    early_stopping: bool = True,
+    patience: int = 5,
+    verbose: bool = True,
+) -> tuple[nn.Module, dict[str, list[float]]]:
     """
-    Train a PyTorch classifier with optional early stopping.
-
-    Args:
-        model: PyTorch model
-        X_train: Training features
-        y_train: Training labels
-        X_val: Validation features
-        y_val: Validation labels
-        epochs: Number of training epochs
-        lr: Learning rate
-        batch_size: Batch size
-        device: Device to use (defaults to CUDA if available)
-        early_stopping: Whether to use early stopping on validation loss
-        patience: Patience for early stopping
-        verbose: Whether to print progress
-
-    Returns:
-        Tuple of (trained_model, history_dict)
+    Train a PyTorch classifier with optional early stopping, restoring the best
+    validation-loss checkpoint upon completion.
     """
-    device = device or get_device()
-    model = model.to(device)
+    resolved_device = device or get_device()
+    model = model.to(resolved_device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    X_train_t = _to_tensor(X_train, torch.float32, device)
-    y_train_t = _to_tensor(y_train, torch.long, device)
-    X_val_t = _to_tensor(X_val, torch.float32, device)
-    y_val_t = _to_tensor(y_val, torch.long, device)
+    X_train_t = _to_tensor(X_train, torch.float32, resolved_device)
+    y_train_t = _to_tensor(y_train, torch.long, resolved_device)
+    X_val_t = _to_tensor(X_val, torch.float32, resolved_device)
+    y_val_t = _to_tensor(y_val, torch.long, resolved_device)
 
     train_dataset = torch.utils.data.TensorDataset(X_train_t, y_train_t)
     train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     n_train = len(train_dataset)
 
-    history = {"train_loss": [], "val_loss": [], "val_acc": [], "train_acc": []}
-    best_val_loss = float('inf')
+    history: dict[str, list[float]] = {
+        "train_loss": [],
+        "val_loss": [],
+        "val_acc": [],
+        "train_acc": [],
+    }
+    best_val_loss = float("inf")
+    best_state = copy.deepcopy(model.state_dict())
     patience_counter = 0
 
     for epoch in range(1, epochs + 1):
@@ -144,7 +132,7 @@ def train_torch(
 
         train_loss = epoch_loss / n_train
         train_acc = epoch_correct / n_train
-        val_loss, val_acc = evaluate_torch(model, X_val_t, y_val_t, device)
+        val_loss, val_acc = evaluate_torch(model, X_val_t, y_val_t, resolved_device)
 
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
@@ -152,90 +140,69 @@ def train_torch(
         history["val_acc"].append(val_acc)
 
         if verbose and epoch % max(1, epochs // 10) == 0:
-            print(f"Epoch {epoch}/{epochs} - "
-                  f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f} | "
-                  f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}")
+            logger.info(
+                "Epoch %d/%d - Train Loss: %.4f, Train Acc: %.4f | Val Loss: %.4f, Val Acc: %.4f",
+                epoch,
+                epochs,
+                train_loss,
+                train_acc,
+                val_loss,
+                val_acc,
+            )
 
-        if early_stopping:
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                patience_counter = 0
-            else:
-                patience_counter += 1
-                if patience_counter >= patience:
-                    if verbose:
-                        print(f"Early stopping at epoch {epoch}")
-                    break
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = copy.deepcopy(model.state_dict())
+            patience_counter = 0
+        elif early_stopping:
+            patience_counter += 1
+            if patience_counter >= patience:
+                if verbose:
+                    logger.info("Early stopping triggered at epoch %d.", epoch)
+                break
 
+    model.load_state_dict(best_state)
     return model, history
 
 
-def evaluate_torch(model, X, y, device=None):
-    """
-    Evaluate a PyTorch classifier.
-
-    Args:
-        model: PyTorch model
-        X: Features (tensor, ndarray, or DataFrame)
-        y: Labels (tensor, ndarray, or Series)
-        device: Device to use
-
-    Returns:
-        Tuple of (loss, accuracy)
-    """
-    device = device or get_device()
-    model = model.to(device)
-    model.eval()
-
-    X = _to_tensor(X, torch.float32, device)
-    y = _to_tensor(y, torch.long, device)
-
-    with torch.no_grad():
-        logits = model(X)
-        loss = F.cross_entropy(logits, y).item()
-        accuracy = (logits.argmax(dim=1) == y).float().mean().item()
-
+def evaluate_torch(
+    model: nn.Module,
+    X: Any,
+    y: Any,
+    device: torch.device | None = None,
+) -> tuple[float, float]:
+    """Evaluate a PyTorch classifier and return `(loss, accuracy)`."""
+    resolved_device = device or get_device()
+    logits = _predict_logits(model, X, resolved_device)
+    y_t = _to_tensor(y, torch.long, resolved_device)
+    loss = F.cross_entropy(logits, y_t).item()
+    accuracy = (logits.argmax(dim=1) == y_t).float().mean().item()
     return loss, accuracy
 
 
-def predict_torch(model, X, device=None):
-    """
-    Make predictions with a PyTorch classifier.
-
-    Args:
-        model: PyTorch model
-        X: Features (tensor, ndarray, or DataFrame)
-        device: Device to use
-
-    Returns:
-        Tuple of (predicted labels, class probabilities) as numpy arrays
-    """
-    device = device or get_device()
-    model = model.to(device)
-    model.eval()
-
-    with torch.no_grad():
-        logits = model(_to_tensor(X, torch.float32, device))
-        proba = torch.softmax(logits, dim=1)
-        pred = logits.argmax(dim=1)
-
+def predict_torch(
+    model: nn.Module,
+    X: Any,
+    device: torch.device | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(predicted_labels, class_probabilities)` as NumPy arrays."""
+    logits = _predict_logits(model, X, device)
+    proba = torch.softmax(logits, dim=1)
+    pred = logits.argmax(dim=1)
     return pred.cpu().numpy(), proba.cpu().numpy()
 
 
-def split_data(df, target_col="target", test_size=0.2, val_size=0.1, random_state=42):
-    """
-    Split data into stratified train, validation, and test sets.
+def split_data(
+    df: pd.DataFrame,
+    target_col: str = "target",
+    test_size: float = 0.2,
+    val_size: float = 0.1,
+    random_state: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, pd.Series]:
+    """Split a DataFrame into stratified `(X_train, X_val, X_test, y_train, y_val, y_test)`."""
+    if not 0 < test_size < 1 or not 0 < val_size < 1 or (test_size + val_size) >= 1:
+        raise ValueError("`test_size` and `val_size` must be in (0, 1) and sum to < 1.")
 
-    Args:
-        df: Input dataframe
-        target_col: Name of target column
-        test_size: Test set fraction (of the full dataset)
-        val_size: Validation set fraction (of the full dataset)
-        random_state: Random seed
-
-    Returns:
-        Tuple of (X_train, X_val, X_test, y_train, y_val, y_test)
-    """
     X = df.drop(columns=[target_col])
     y = df[target_col]
 
@@ -243,8 +210,10 @@ def split_data(df, target_col="target", test_size=0.2, val_size=0.1, random_stat
         X, y, test_size=test_size, stratify=y, random_state=random_state
     )
     X_train, X_val, y_train, y_val = train_test_split(
-        X_temp, y_temp, test_size=val_size / (1 - test_size), stratify=y_temp,
+        X_temp,
+        y_temp,
+        test_size=val_size / (1.0 - test_size),
+        stratify=y_temp,
         random_state=random_state,
     )
-
     return X_train, X_val, X_test, y_train, y_val, y_test
